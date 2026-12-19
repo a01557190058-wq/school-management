@@ -1,0 +1,464 @@
+// School Management — Prisma schema (PostgreSQL)
+// Companion explanation: see README.md ("Data model & relationships").
+//
+// Conventions:
+// - IDs are cuid strings; tables are @@map()'ed to snake_case.
+// - Bilingual content is stored side-by-side (nameEn / nameAr, titleEn / titleAr)
+//   so both locales are first-class without a separate translations table.
+// - Ownership / targeting invariants that span several optional FKs
+//   (Document owner, Announcement target) are enforced in the service layer
+//   and, for Document, by a CHECK constraint in the initial migration.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  ADMIN
+  TEACHER
+  GUARDIAN
+  STUDENT
+}
+
+enum AppLocale {
+  AR
+  EN
+}
+
+enum Gender {
+  MALE
+  FEMALE
+}
+
+enum ApplicationStatus {
+  DRAFT
+  SUBMITTED
+  UNDER_REVIEW
+  ACCEPTED
+  REJECTED
+  WAITLISTED
+  ENROLLED
+  WITHDRAWN
+}
+
+enum StudentStatus {
+  ACTIVE
+  SUSPENDED
+  ON_LEAVE
+  GRADUATED
+  WITHDRAWN
+}
+
+enum GuardianRelationship {
+  FATHER
+  MOTHER
+  GUARDIAN
+  OTHER
+}
+
+enum GradeStage {
+  ELEMENTARY
+  MIDDLE
+  SECONDARY
+}
+
+enum AcademicYearStatus {
+  UPCOMING
+  ACTIVE
+  COMPLETED
+}
+
+enum DocumentType {
+  BIRTH_CERTIFICATE
+  NATIONAL_ID
+  PASSPORT
+  PHOTO
+  TRANSCRIPT
+  MEDICAL_RECORD
+  OTHER
+}
+
+enum AnnouncementAudience {
+  ALL
+  STUDENTS
+  GUARDIANS
+  TEACHERS
+  ADMINS
+}
+
+enum AnnouncementPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  STATUS_CHANGE
+  LOGIN
+  LOGOUT
+  EXPORT
+  OTHER
+}
+
+// ---------------------------------------------------------------------------
+// User — a login account. Optional 1:1 profiles link it to Guardian / Student.
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  role         UserRole
+  fullName     String
+  phone        String?
+  locale       AppLocale @default(AR)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  sessionVersion Int     @default(0) // bumped on logout/password change to revoke JWTs
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  guardianProfile       Guardian?
+  studentProfile        Student?       @relation("StudentUser")
+  homeroomClasses       Class[]        @relation("HomeroomTeacher")
+  authoredAnnouncements Announcement[] @relation("AnnouncementAuthor")
+  reviewedApplications  Application[]  @relation("ApplicationReviewer")
+  uploadedDocuments     Document[]     @relation("DocumentUploader")
+  documents             Document[]     @relation("DocumentUserOwner")
+  auditLogs             AuditLog[]     @relation("AuditActor")
+  settingsUpdates       SchoolSetting[] @relation("SettingsUpdater")
+
+  @@index([role])
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// AcademicYear — e.g. "2026-2027". Exactly one row should have isCurrent=true
+// (enforced in a transaction by the service layer when rolling the year over).
+// ---------------------------------------------------------------------------
+
+model AcademicYear {
+  id        String             @id @default(cuid())
+  name      String             @unique // e.g. "2026-2027"
+  startsAt  DateTime           @db.Date
+  endsAt    DateTime           @db.Date
+  status    AcademicYearStatus @default(UPCOMING)
+  isCurrent Boolean            @default(false)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  classes       Class[]
+  applications  Application[]
+  announcements Announcement[]
+
+  @@map("academic_years")
+}
+
+// ---------------------------------------------------------------------------
+// Grade — a reusable curriculum level (Grade 1 .. Grade 12).
+// It is deliberately NOT tied to an AcademicYear: the same Grade 5 exists
+// every year. A Class is the per-year instance of a Grade.
+// ---------------------------------------------------------------------------
+
+model Grade {
+  id        String     @id @default(cuid())
+  level     Int        @unique // 1..12 (CHECK constraint in migration)
+  nameEn    String // e.g. "Grade 5"
+  nameAr    String // e.g. "الصف الخامس"
+  stage     GradeStage
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  classes       Class[]
+  applications  Application[]
+  announcements Announcement[]
+
+  @@map("grades")
+}
+
+// ---------------------------------------------------------------------------
+// Class — one cohort section in one academic year: Grade 5-A, 2026-2027.
+// homeroomTeacher is the TEACHER user responsible for the section.
+// ---------------------------------------------------------------------------
+
+model Class {
+  id                String  @id @default(cuid())
+  name              String // e.g. "5-A"
+  room              String?
+  capacity          Int     @default(30)
+  academicYearId    String
+  gradeId           String
+  homeroomTeacherId String?
+
+  academicYear    AcademicYear   @relation(fields: [academicYearId], references: [id], onDelete: Restrict)
+  grade           Grade          @relation(fields: [gradeId], references: [id], onDelete: Restrict)
+  homeroomTeacher User?          @relation("HomeroomTeacher", fields: [homeroomTeacherId], references: [id], onDelete: SetNull)
+  students        Student[]
+  announcements   Announcement[]
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@unique([academicYearId, gradeId, name])
+  @@index([gradeId])
+  @@index([academicYearId])
+  @@index([homeroomTeacherId])
+  @@map("classes")
+}
+
+// ---------------------------------------------------------------------------
+// Guardian — parent / legal guardian. May optionally have a portal User login.
+// Connected to students through the explicit StudentGuardian join model so a
+// link can carry relationship (father/mother/...) and an isPrimary flag.
+// ---------------------------------------------------------------------------
+
+model Guardian {
+  id         String   @id @default(cuid())
+  fullNameEn String
+  fullNameAr String
+  email      String?  @unique
+  phone      String   @unique
+  occupation String?
+  address    String?
+  userId     String?  @unique
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  user         User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  studentLinks StudentGuardian[]
+  documents    Document[]
+  applications Application[]     @relation("ApplicationGuardian")
+
+  @@map("guardians")
+}
+
+// ---------------------------------------------------------------------------
+// Student — enrolled learner. classId is nullable: an accepted applicant may
+// exist before being placed into a section. applicationId points back to the
+// admission Application that produced this record (1:1, optional).
+// Soft-deleted via deletedAt (null = active record); queries must filter it.
+// ---------------------------------------------------------------------------
+
+model Student {
+  id            String        @id @default(cuid())
+  studentCode   String        @unique // e.g. "STU-2026-0001"
+  fullNameEn    String
+  fullNameAr    String
+  dateOfBirth   DateTime      @db.Date
+  gender        Gender
+  status        StudentStatus @default(ACTIVE)
+  email         String?       @unique
+  phone         String?
+  address       String?
+  classId       String?
+  userId        String?       @unique // optional student portal login
+  applicationId String?       @unique // origin admission application, if any
+  deletedAt     DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  class         Class?            @relation(fields: [classId], references: [id], onDelete: SetNull)
+  user          User?             @relation("StudentUser", fields: [userId], references: [id], onDelete: SetNull)
+  application   Application?      @relation("AcceptedApplication", fields: [applicationId], references: [id], onDelete: SetNull)
+  guardianLinks StudentGuardian[]
+  documents     Document[]
+
+  @@index([classId])
+  @@index([status])
+  @@index([deletedAt])
+  @@map("students")
+}
+
+// Explicit many-to-many join: a student can have several guardians and a
+// guardian can have several children, each link with its own relationship.
+model StudentGuardian {
+  studentId    String
+  guardianId   String
+  relationship GuardianRelationship
+  isPrimary    Boolean              @default(false)
+  notes        String?
+  createdAt    DateTime             @default(now())
+
+  student  Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  guardian Guardian @relation(fields: [guardianId], references: [id], onDelete: Cascade)
+
+  @@id([studentId, guardianId])
+  @@index([guardianId])
+  @@map("student_guardians")
+}
+
+// ---------------------------------------------------------------------------
+// Application — admission request for a place in desiredGradeId for a given
+// AcademicYear. Flow: SUBMITTED -> UNDER_REVIEW -> ACCEPTED/REJECTED/WAITLISTED
+// -> ENROLLED (a Student row is then created and linked via resultingStudent).
+// ---------------------------------------------------------------------------
+
+model Application {
+  id                  String            @id @default(cuid())
+  applicationNumber   String            @unique // e.g. "APP-2026-0001"
+  applicantFullNameEn String
+  applicantFullNameAr String
+  dateOfBirth         DateTime          @db.Date
+  gender              Gender
+  previousSchool      String?
+  notes               String?
+  status              ApplicationStatus @default(SUBMITTED)
+  desiredGradeId      String
+  academicYearId      String
+  guardianId          String? // who submitted it (optional: walk-in applications)
+  reviewedById        String?
+  reviewedAt          DateTime?
+  decisionNotes       String?
+  submittedAt         DateTime          @default(now())
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+
+  desiredGrade     Grade        @relation(fields: [desiredGradeId], references: [id], onDelete: Restrict)
+  academicYear     AcademicYear @relation(fields: [academicYearId], references: [id], onDelete: Restrict)
+  guardian         Guardian?    @relation("ApplicationGuardian", fields: [guardianId], references: [id], onDelete: SetNull)
+  reviewedBy       User?        @relation("ApplicationReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  // 1:1 back-relation: the FK lives on Student.applicationId (unique).
+  // Reading application.resultingStudent is the enrolled student, if any.
+  resultingStudent Student?     @relation("AcceptedApplication")
+  documents        Document[]
+
+  @@index([status])
+  @@index([academicYearId])
+  @@index([desiredGradeId])
+  @@index([guardianId])
+  @@map("applications")
+}
+
+// ---------------------------------------------------------------------------
+// Document — a stored file (fileUrl = path/key in local or S3 storage).
+// Exactly ONE owner FK must be set (student / guardian / application / user).
+// Enforced by a CHECK constraint in the initial migration + service layer.
+// uploadedBy is nullable: public admission uploads have no authenticated user.
+// ---------------------------------------------------------------------------
+
+model Document {
+  id            String       @id @default(cuid())
+  fileName      String
+  fileUrl       String
+  mimeType      String?
+  sizeBytes     Int?
+  type          DocumentType @default(OTHER)
+  uploadedById  String?
+  studentId     String?
+  guardianId    String?
+  applicationId String?
+  userId        String?
+  expiresAt     DateTime?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  uploadedBy  User?        @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  student     Student?     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  guardian    Guardian?    @relation(fields: [guardianId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  user        User?        @relation("DocumentUserOwner", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+  @@index([guardianId])
+  @@index([applicationId])
+  @@index([userId])
+  @@index([type])
+  @@map("documents")
+}
+
+// ---------------------------------------------------------------------------
+// Announcement — bilingual notice. targeting is optional and layered:
+// academicYearId (whole year) -> gradeId (a level) -> classId (one section).
+// If classId is set it is the most specific target and wins.
+// ---------------------------------------------------------------------------
+
+model Announcement {
+  id             String               @id @default(cuid())
+  titleEn        String
+  titleAr        String
+  bodyEn         String
+  bodyAr         String
+  audience       AnnouncementAudience @default(ALL)
+  priority       AnnouncementPriority @default(NORMAL)
+  isPinned       Boolean              @default(false)
+  publishedAt    DateTime             @default(now())
+  expiresAt      DateTime?
+  authorId       String
+  academicYearId String?
+  gradeId        String?
+  classId        String?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  author       User          @relation("AnnouncementAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  academicYear AcademicYear? @relation(fields: [academicYearId], references: [id], onDelete: SetNull)
+  grade        Grade?        @relation(fields: [gradeId], references: [id], onDelete: SetNull)
+  class        Class?        @relation(fields: [classId], references: [id], onDelete: SetNull)
+
+  @@index([audience, publishedAt])
+  @@index([isPinned, publishedAt])
+  @@index([classId])
+  @@index([gradeId])
+  @@map("announcements")
+}
+
+// ---------------------------------------------------------------------------
+// AuditLog — append-only trail. actorId is nullable so entries survive when a
+// user is deleted (SetNull); entityType/entityId are strings ("Student", id)
+// so any model can be audited without a FK per model.
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  actorId    String?
+  action     AuditAction
+  entityType String
+  entityId   String?
+  oldValues  Json?       @db.JsonB
+  newValues  Json?       @db.JsonB
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime    @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// SchoolSetting — singleton row (singletonKey = "default") edited from the
+// admin Settings page. Public Apply reads admissionsOpen; the email helper
+// checks emailNotifications before sending confirmations.
+// ---------------------------------------------------------------------------
+
+model SchoolSetting {
+  id                   String    @id @default(cuid())
+  singletonKey         String    @unique @default("default")
+  admissionsOpen       Boolean   @default(true)
+  applicationDeadline  DateTime?
+  supportEmail         String?
+  supportPhone         String?
+  emailNotifications   Boolean   @default(true)
+  updatedById          String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  updatedBy User? @relation("SettingsUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("school_settings")
+}
